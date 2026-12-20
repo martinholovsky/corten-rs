@@ -6,6 +6,7 @@ Newest first. Releases are tags signed with the maintainer's OpenPGP key; verify
 
 ### Changed
 
+- `serde_json` 1.0.154 → 1.0.157, `serde`, `serde_core` and `serde_derive` 1.0.229 → 1.0.230 and `pin-project-lite` 0.2.17 → 0.2.19, `Cargo.lock` only (2026-12-20). `serde_json`: RUSTSEC-2026-0649 (a `RawValue` deserialized from a map skips validation; Corten uses no `RawValue`), RUSTSEC-2026-0650 (parsing a `Value` from untrusted input can overflow the stack) and RUSTSEC-2026-0659 (a non-UTF-8 error message), all dated 2026-12-06. Only `corten-gateway` uses `serde_json`, and it reads ID-token header and claim fields as `Value` (`idtoken.rs`), the shape 0650 names; whether the bug is reachable there was not measured. The four other crates were yanked. Together they had failed `main`'s weekly CI since 2026-12-07 (runs 47872259136 and 49408609438): `cargo deny` on the advisories and yanked crates, and `tests` in `corten-std`'s `phase4_fixtures`, whose fixture crates resolve `--offline` without a lock file and found only the yanked `pin-project-lite`. Reproduced in fresh `rust:1.99.1-slim-bookworm` containers: the test fails on `main` and passes after the bump. `cargo audit` (exit 1 before, 0 after) and `cargo deny check` pass.
 - **Link review recorded** (2026-11-27): Semgrep (already rejected), osv-scanner and genTree skipped, with reasons in `docs/gates/phase-5.md`, Part 4 step 2.
 
 ## v0.2.0 (2026-11-25)
