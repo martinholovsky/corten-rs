@@ -4,6 +4,10 @@ Newest first. Releases are tags signed with the maintainer's OpenPGP key; verify
 
 ## Unreleased
 
+### Security
+
+- **A checked repository could run a program with the operator's privileges, outside the sandbox and before the dependency policy** (2026-12-22; v0.1.0 and v0.2.0 are affected). `cargo metadata` and `cargo vendor` run outside the sandbox, and cargo acts on `.cargo/config.toml` during them: it ran a registry's `credential-provider`, and loaded a library named in `[env]` (`LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`) into the compiler. `check`, `build` and `fix` now read the merged configuration first, refuse a credential provider the operator's own configuration does not have, and blank the repository's `[env]` entries for those two steps. **A repository that sets a credential provider for its private registry must have it moved to the operator's `$CARGO_HOME/config.toml`.** Details in `crates/cargo-corten/README.md`, "What it overrides".
+
 ### Added
 
 - **`cargo corten fix`** (2026-12-22): lists the rewrites that need no decision from the author, and writes them with `--apply`: casts that lose nothing (`x as u64` to `u64::from(x)`) and `dbg!` left in. Narrowing casts, unchecked arithmetic and mixed precedence are not rewritten, each for a reason in `crates/cargo-corten/README.md`. Same dependency policy and sandbox as `check`; a pass that no longer compiles is undone; a compiler message forged by a procedural macro cannot insert text. It is not a check.

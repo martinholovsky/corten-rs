@@ -18,6 +18,7 @@ use cargo_corten::explain;
 use cargo_corten::fix::{self, Edit, Flagged};
 use cargo_corten::json::Json;
 use cargo_corten::provenance::{Artifact, BuildFacts};
+use cargo_corten::repo_config::{self, Vetted};
 use cargo_corten::{
     BuildSandbox, Toolchain, build_command, check_command, check_rustc_version, deps, fix_command,
     lint_command, metadata_command, profile, profile_rustflags, provenance, sha256, vendor_command,
@@ -254,8 +255,10 @@ fn dependency_policy(
     conf: &Path,
     policy: &DepPolicy,
     allow: &BTreeSet<String>,
+    vetted: &Vetted,
 ) -> Result<(bool, Json), String> {
-    let mut cmd = metadata_command(toolchain, manifest_path, conf).map_err(|e| e.to_string())?;
+    let mut cmd =
+        metadata_command(toolchain, manifest_path, conf, vetted).map_err(|e| e.to_string())?;
     let out = cmd
         .stderr(Stdio::inherit())
         .output()
@@ -372,6 +375,7 @@ struct BuildRequest<'a> {
     manifest_path: Option<&'a Path>,
     conf: &'a Path,
     metadata: &'a Json,
+    vetted: &'a Vetted,
     unpinned_driver: Option<&'a Path>,
     sbom: Option<&'a Path>,
     provenance: Option<&'a Path>,
@@ -523,6 +527,7 @@ fn prepare_sandbox(
     conf: &Path,
     metadata: &Json,
     locked: bool,
+    vetted: &Vetted,
 ) -> Result<(BuildSandbox, VendorRoot), String> {
     let sandbox = find_sandbox()?;
     let workspace_root = PathBuf::from(str_field(metadata, "workspace_root")?);
@@ -535,7 +540,7 @@ fn prepare_sandbox(
         .to_path_buf();
     let root = vendor_root(&target_dir)?;
     let vendor_dir = root.dir.join("vendor");
-    let mut vendor = vendor_command(toolchain, manifest_path, conf, &vendor_dir, locked)
+    let mut vendor = vendor_command(toolchain, manifest_path, conf, &vendor_dir, locked, vetted)
         .map_err(|e| e.to_string())?;
     let vendored = vendor
         .stderr(Stdio::inherit())
@@ -571,6 +576,7 @@ fn hermetic_build(req: &BuildRequest<'_>) -> Result<(), String> {
         req.conf,
         req.metadata,
         true,
+        req.vetted,
     )?;
     let (workspace_root, target_dir) = (&plan.workspace_root, &plan.target_dir);
     // Corten's own lints first: the build pass applies only Clippy's. Each
@@ -629,9 +635,17 @@ fn platform_sandbox(
     manifest_path: Option<&Path>,
     conf: &ConfDir,
     metadata: &Json,
+    vetted: &Vetted,
 ) -> Result<(Option<BuildSandbox>, Option<VendorRoot>), String> {
     if cfg!(target_os = "linux") {
-        let (plan, root) = prepare_sandbox(toolchain, manifest_path, conf.path(), metadata, false)?;
+        let (plan, root) = prepare_sandbox(
+            toolchain,
+            manifest_path,
+            conf.path(),
+            metadata,
+            false,
+            vetted,
+        )?;
         return Ok((Some(plan), Some(root)));
     }
     eprintln!(
@@ -646,16 +660,18 @@ fn run_check(
     manifest_path: Option<&Path>,
     conf: &ConfDir,
     metadata: &Json,
+    vetted: &Vetted,
     unpinned_driver: Option<&Path>,
 ) -> ExitCode {
-    let (plan, _vendor_root) = match platform_sandbox(toolchain, manifest_path, conf, metadata) {
-        Ok(sandbox) => sandbox,
-        Err(e) => {
-            // Fail closed: no sandbox, no check.
-            eprintln!("cargo corten check: {e}");
-            return ExitCode::from(EXIT_FAILED);
-        }
-    };
+    let (plan, _vendor_root) =
+        match platform_sandbox(toolchain, manifest_path, conf, metadata, vetted) {
+            Ok(sandbox) => sandbox,
+            Err(e) => {
+                // Fail closed: no sandbox, no check.
+                eprintln!("cargo corten check: {e}");
+                return ExitCode::from(EXIT_FAILED);
+            }
+        };
     let mut command = match check_command(toolchain, manifest_path, conf.path(), plan.as_ref()) {
         Ok(command) => command,
         Err(e) => {
@@ -727,9 +743,10 @@ fn run_fix(
     manifest_path: Option<&Path>,
     conf: &ConfDir,
     metadata: &Json,
+    vetted: &Vetted,
     write: bool,
 ) -> Result<(), String> {
-    let (plan, _vendor_root) = platform_sandbox(toolchain, manifest_path, conf, metadata)?;
+    let (plan, _vendor_root) = platform_sandbox(toolchain, manifest_path, conf, metadata, vetted)?;
     let canonical = |key| -> Result<PathBuf, String> {
         let dir = str_field(metadata, key)?;
         // A target directory that does not exist yet holds no source.
@@ -1237,6 +1254,14 @@ fn rustc_supported(toolchain: &Toolchain) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+/// The toolchain to drive, refused when its rustc is too old.
+fn supported_toolchain() -> Result<Toolchain, String> {
+    let toolchain = Toolchain::from_env(env::var_os("CARGO"), env::var_os("RUSTC"))
+        .map_err(|e| e.to_string())?;
+    rustc_supported(&toolchain)?;
+    Ok(toolchain)
+}
+
 /// The subcommand of a [`Request`], with what only it takes.
 enum Action {
     Check,
@@ -1328,29 +1353,29 @@ fn main() -> ExitCode {
     else {
         return ExitCode::SUCCESS;
     };
-    let (policy, allow) = match operator_inputs(dep_policy, allow_deps) {
+    let inputs = operator_inputs(dep_policy, allow_deps)
+        .and_then(|(policy, allow)| Ok((policy, allow, supported_toolchain()?)));
+    let (policy, allow, toolchain) = match inputs {
         Ok(inputs) => inputs,
         Err(e) => {
             eprintln!("error: {e}");
             return ExitCode::from(EXIT_USAGE);
         }
     };
-    let toolchain = match Toolchain::from_env(env::var_os("CARGO"), env::var_os("RUSTC")) {
-        Ok(toolchain) => toolchain,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return ExitCode::from(EXIT_USAGE);
-        }
-    };
-    if let Err(e) = rustc_supported(&toolchain) {
-        eprintln!("error: {e}");
-        return ExitCode::from(EXIT_USAGE);
-    }
     let conf = match ConfDir::create(&policy) {
         Ok(conf) => conf,
         Err(e) => {
             eprintln!("error: could not create the Clippy configuration directory: {e}");
             return ExitCode::from(EXIT_USAGE);
+        }
+    };
+    // Before the first cargo command that could act on it: this and
+    // `cargo vendor` run outside the sandbox.
+    let vetted = match repo_config::vet(&toolchain) {
+        Ok(vetted) => vetted,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(EXIT_FAILED);
         }
     };
     let metadata = match dependency_policy(
@@ -1359,6 +1384,7 @@ fn main() -> ExitCode {
         conf.path(),
         &policy,
         &allow,
+        &vetted,
     ) {
         Ok((true, metadata)) => metadata,
         Ok((false, _)) => return ExitCode::from(EXIT_FAILED),
@@ -1375,6 +1401,7 @@ fn main() -> ExitCode {
                 manifest_path.as_deref(),
                 &conf,
                 &metadata,
+                &vetted,
                 unpinned_driver.as_deref(),
             );
         }
@@ -1385,6 +1412,7 @@ fn main() -> ExitCode {
                 manifest_path: manifest_path.as_deref(),
                 conf: conf.path(),
                 metadata: &metadata,
+                vetted: &vetted,
                 unpinned_driver: unpinned_driver.as_deref(),
                 sbom: sbom.as_deref(),
                 provenance: provenance.as_deref(),
@@ -1397,6 +1425,7 @@ fn main() -> ExitCode {
                 manifest_path.as_deref(),
                 &conf,
                 &metadata,
+                &vetted,
                 apply,
             ),
         ),
