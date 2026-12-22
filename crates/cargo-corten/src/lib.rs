@@ -14,6 +14,7 @@ pub mod fix;
 pub mod json;
 pub mod profile;
 pub mod provenance;
+pub mod repo_config;
 pub use corten_sha256 as sha256;
 
 use std::ffi::OsString;
@@ -619,8 +620,10 @@ pub fn vendor_command(
     conf_dir: &Path,
     vendor_dir: &Path,
     locked: bool,
+    vetted: &repo_config::Vetted,
 ) -> Result<Command, ConfDirError> {
     let mut cmd = pinned_cargo(toolchain, conf_dir)?;
+    cmd.args(vetted.overrides());
     cmd.arg("vendor");
     if locked {
         cmd.arg("--locked");
@@ -636,8 +639,9 @@ pub fn vendor_command(
 }
 
 /// The `cargo metadata` invocation the dependency policy reads, under the
-/// same environment as the check (so the repository's configuration cannot
-/// run a program here either).
+/// same environment as the check. It runs outside the sandbox, so it needs
+/// `vetted`: the repository's configuration was read first, names no
+/// credential provider, and its `[env]` entries are blanked here.
 ///
 /// # Errors
 ///
@@ -646,8 +650,10 @@ pub fn metadata_command(
     toolchain: &Toolchain,
     manifest_path: Option<&Path>,
     conf_dir: &Path,
+    vetted: &repo_config::Vetted,
 ) -> Result<Command, ConfDirError> {
     let mut cmd = pinned_cargo(toolchain, conf_dir)?;
+    cmd.args(vetted.overrides());
     cmd.args(["metadata", "--format-version", "1"]);
     if let Some(path) = manifest_path {
         cmd.arg(manifest_arg(path));

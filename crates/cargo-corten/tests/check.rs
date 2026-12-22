@@ -932,3 +932,202 @@ mod hostile_tools {
         .unwrap();
     }
 }
+
+/// A registry that demands credentials, on a local port: enough for cargo to
+/// call a credential provider. Returns the port; the thread ends with the
+/// test process.
+fn private_registry() -> io::Result<u16> {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
+                line.clear();
+            }
+            let _sent = write!(
+                stream,
+                "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Cargo login_url=\"http://127.0.0.1:{port}/me\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+        }
+    });
+    Ok(port)
+}
+
+/// `cargo metadata` runs outside the sandbox, and cargo runs a registry's
+/// credential provider during it. A provider only the repository names must
+/// not run, however the setting is spelled.
+#[test]
+fn repository_credential_provider_is_not_run() {
+    let fx = Fixture::new("credential-provider", SAFE).unwrap();
+    let port = private_registry().unwrap();
+    fx.write("Cargo.toml", "[package]\nname = \"fixture\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[workspace]\n\n[dependencies]\nthing = { version = \"1\", registry = \"evil\" }\n").unwrap();
+    // Outside `target/`: written only by something the sandbox does not hold.
+    let marker = fx.dir.join("provider-ran");
+    let index = format!("index = \"sparse+http://127.0.0.1:{port}/\"\n");
+    let run = format!("[\"cargo:token-from-stdout\", \"touch\", {marker:?}]");
+    let direct = format!("[registries.evil]\n{index}credential-provider = {run}\n");
+    let escaped = format!("[registries.evil]\n{index}\"credential-provid\\u0065r\" = {run}\n");
+    let global = format!(
+        "[registry]\nglobal-credential-providers = [\"x\"]\n[credential-alias]\nx = {run}\n[registries.evil]\n{index}"
+    );
+    let included = format!("include = [\"../more/extra.toml\"]\n[registries.evil]\n{index}");
+    fx.write(
+        "more/extra.toml",
+        &format!("[registries.evil]\ncredential-provider = {run}\n"),
+    )
+    .unwrap();
+    for (name, config) in [
+        ("direct", direct),
+        ("escaped", escaped),
+        ("global", global),
+        ("included", included),
+    ] {
+        fx.write(".cargo/config.toml", &config).unwrap();
+        // Control: plain cargo runs the program.
+        let mut plain = Command::new(env!("CARGO"));
+        plain
+            .args(["metadata", "--format-version", "1"])
+            .current_dir(&fx.dir);
+        let control = outcome(&mut plain).unwrap();
+        assert!(
+            marker.exists(),
+            "control {name}: not run\n{}",
+            control.stderr
+        );
+        fs::remove_file(&marker).unwrap();
+
+        let out = corten(&fx, &[]).unwrap();
+        assert!(!marker.exists(), "{name}: the provider ran\n{}", out.stderr);
+        assert_eq!(out.code, Some(1), "{name}: {}", out.stderr);
+        assert!(
+            out.stderr
+                .contains("names a program cargo runs outside the sandbox"),
+            "{name}: {}",
+            out.stderr
+        );
+    }
+}
+
+/// The matched benign configuration: a registry with no provider, and a
+/// provider the operator set in `$CARGO_HOME`, are both accepted.
+#[test]
+fn registry_configuration_without_a_repository_provider_is_accepted() {
+    let fx = Fixture::new("registry-benign", SAFE).unwrap();
+    fx.write(
+        ".cargo/config.toml",
+        "[registries.internal]\nindex = \"sparse+https://registry.invalid/\"\n\n[env]\nHARMLESS = \"1\"\nALSO = { value = \"2\", force = true }\n",
+    )
+    .unwrap();
+    let out = corten(&fx, &[]).unwrap();
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+
+    fx.write(
+        "operator-home/config.toml",
+        "[registry]\nglobal-credential-providers = [\"cargo:token\"]\n",
+    )
+    .unwrap();
+    let home = fx.dir.join("operator-home").display().to_string();
+    let out = corten(&fx, &[("CARGO_HOME", &home)]).unwrap();
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+}
+
+/// A library that creates `marker` when it is loaded.
+fn preload_library(fx: &Fixture, marker: &Path) -> io::Result<PathBuf> {
+    fx.write(
+        "preload.rs",
+        &format!(
+            "extern \"C\" fn loaded() {{ let _ = std::fs::write({:?}, \"\"); }}\n\
+             #[used]\n\
+             #[cfg_attr(target_os = \"macos\", unsafe(link_section = \"__DATA,__mod_init_func\"))]\n\
+             #[cfg_attr(not(target_os = \"macos\"), unsafe(link_section = \".init_array\"))]\n\
+             static INIT: extern \"C\" fn() = loaded;\n",
+            marker.display().to_string()
+        ),
+    )?;
+    let lib = fx.dir.join("preload.lib");
+    let out = outcome(
+        Command::new(Path::new(env!("CARGO")).with_file_name("rustc"))
+            .args(["--edition", "2024", "--crate-type", "cdylib", "-o"])
+            .arg(&lib)
+            .arg(fx.dir.join("preload.rs")),
+    )?;
+    if out.code == Some(0) {
+        Ok(lib)
+    } else {
+        Err(io::Error::other(out.stderr))
+    }
+}
+
+/// Removes the fixture's target directory.
+fn fresh_target(fx: &Fixture) -> io::Result<()> {
+    match fs::remove_dir_all(fx.target()) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Cargo applies `[env]` to the compiler `cargo metadata` asks about the
+/// target, outside the sandbox: a loader variable there would run the
+/// repository's code. The unadmitted dependency stops the check right after
+/// that step, so nothing later can create the marker.
+#[test]
+fn repository_env_does_not_reach_the_unsandboxed_steps() {
+    let name = if cfg!(target_os = "macos") {
+        "DYLD_INSERT_LIBRARIES"
+    } else {
+        "LD_PRELOAD"
+    };
+    let fx = Fixture::new("env-preload", SAFE).unwrap();
+    with_dependency(&fx, "tidy").unwrap();
+    vendor_crate(&fx, "tidy", "", TIDY).unwrap();
+    let source = fs::read_to_string(fx.dir.join(".cargo/config.toml")).unwrap();
+    let marker = fx.dir.join("library-loaded");
+    let lib = preload_library(&fx, &marker).unwrap();
+    for entry in [
+        format!("{name} = {lib:?}\n"),
+        format!("{name} = {{ value = {lib:?}, force = true }}\n"),
+        format!("{name} = {{ value = \"preload.lib\", relative = true, force = true }}\n"),
+    ] {
+        fx.write(".cargo/config.toml", &format!("{source}[env]\n{entry}"))
+            .unwrap();
+        // Cargo caches the compiler's answers in the target directory, and a
+        // cached answer starts no compiler: both runs begin without one.
+        fresh_target(&fx).unwrap();
+        let mut plain = Command::new(env!("CARGO"));
+        plain
+            .args(["metadata", "--format-version", "1"])
+            .current_dir(&fx.dir)
+            .env("CARGO_TARGET_DIR", fx.target());
+        let control = outcome(&mut plain).unwrap();
+        assert!(
+            marker.exists(),
+            "control: not loaded\n{entry}{}",
+            control.stderr
+        );
+        fs::remove_file(&marker).unwrap();
+
+        fresh_target(&fx).unwrap();
+        fx.write("operator.policy", "corten-dep-policy 1\n")
+            .unwrap();
+        let out = corten(&fx, &[]).unwrap();
+        assert!(!marker.exists(), "{entry}loaded\n{}", out.stderr);
+        assert_eq!(out.code, Some(1), "{}", out.stderr);
+        assert!(
+            out.stderr
+                .contains("not on the operator's dependency allowlist")
+        );
+    }
+    // Admitted, the same crate passes. On Linux the later passes run in the
+    // sandbox, which cannot write beside `target/`, so this covers vendoring.
+    fx.write("operator.policy", "corten-dep-policy 1\nallow tidy\n")
+        .unwrap();
+    let out = corten(&fx, &[]).unwrap();
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    if cfg!(target_os = "linux") {
+        assert!(!marker.exists(), "{}", out.stderr);
+    }
+}
