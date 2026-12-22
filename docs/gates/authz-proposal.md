@@ -70,7 +70,7 @@ Q3 asked for this once step 1 existed. **Recommendation: keep `Policy` as the in
 
 | | `corten_std::authz` (step 1) | `cedar-policy` 4.16.0, default features |
 | --- | --- | --- |
-| Packages added | 0 | 67 that `corten-std` does not already have (`cargo tree`, Linux, normal and build dependencies) |
+| Packages added | 0 | 71 that `corten-std` does not already have (`cargo tree` on one lockfile holding both, Linux, normal and build dependencies). First recorded as 67, which compared package names across two lockfiles |
 | `cargo deny` with this repository's `deny.toml` | Passes | Fails: 3 licence rejections (`Zlib` twice, `Apache-2.0 WITH LLVM-exception` once) and 3 duplicate crates. No advisory it refuses |
 | Build | Part of the prelude | 621 s of CPU for a release build of an empty program that depends on it; its build script generates parsers |
 | What it guarantees | A protected operation needs a proof for that key | The same, no more: it would sit behind `Policy::allows` |
