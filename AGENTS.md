@@ -58,7 +58,7 @@ Distilled from the owner's decisions (spec section 8). Apply them to every new i
 - **Workspace conventions.** Edition 2024, toolchain pinned in `rust-toolchain.toml`, lints in the workspace `Cargo.toml` (`unsafe_code = "forbid"`, no `unwrap`/`expect`/`panic` outside tests, `#[expect]` with a reason instead of `#[allow]`). `cargo-corten` has no dependencies on purpose: it is part of the trusted base. Adding one needs a reason and must pass `deny.toml`.
 - **A test of a hostile configuration needs a control.** Show the configuration bypasses plain cargo before showing the checker stops it, and run cargo from the fixture's directory: cargo reads `.cargo/config.toml` from the working directory, not from `--manifest-path`.
 
-Threat model: kept outside the public repository (`evidence/threat-model/threat-model.md`, class 2 below: it lists unfixed weaknesses), covers 2d470d19aade4a542ee211a9aa80bf2c49210bdf
+Threat model: kept outside the public repository (`evidence/threat-model/threat-model.md`, class 2 below: it lists unfixed weaknesses), covers 43514b5f19c27235f7d23df49ab46ce3980fc7f3
 
 Update it, and the commit it covers, when a change adds an entry point, runs something new outside the sandbox, or changes a token, key, grant or manifest format. A copy of its open threats never goes into a tracked file, a commit message or a pull request before they are fixed.
 
