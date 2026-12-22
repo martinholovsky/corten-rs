@@ -20,7 +20,7 @@ It's measured against all 944 weaknesses in MITRE's CWE catalogue. The target is
 
 - **Not a new language.** It's Rust with a stricter profile.
 - **Not "bulletproof".** It can enforce a wrong policy perfectly. Authorization rules, business logic and requirements are still your job.
-- **Not finished.** Phases 0 to 5 are implemented and Phase 6 is in progress; the Phase 1 to 3 gates are only partly passed, Phase 4's mechanisms back C rows only, and releases are signed tags: v0.1.0 (no prebuilt binaries), v0.2.0 and v0.2.1 (a security release: use it, not the earlier two), the last two with prebuilt `corten-driver` binaries for Linux x86_64 and macOS (arm64 and x86_64) that `cargo-corten` pins by SHA-256.
+- **Not finished.** Phases 0 to 5 are implemented and Phase 6 is in progress; the Phase 1 to 3 gates are only partly passed, Phase 4's mechanisms back C rows only, and releases are signed tags: v0.1.0 (no prebuilt binaries), v0.2.0 (with prebuilt `corten-driver` binaries for Linux x86_64 and macOS, arm64 and x86_64) and v0.2.1 (a security release: use it, not the earlier two; it attaches no binaries, and its `cargo-corten` pins the v0.2.0 ones by SHA-256).
 
 ## Why "Corten"
 
@@ -119,7 +119,7 @@ $ driver="$(scripts/build-driver.sh)"                       # Corten's own lints
 $ cd path/to/your-crate && cargo corten check --unpinned-driver "$driver"
 ```
 
-`scripts/build-driver.sh` installs the nightly that `crates/corten-lints` pins, with `rustc-dev`, on first use. A driver you build is no release binary, so the checker takes it only through `--unpinned-driver` and says so on every run; without the flag it accepts only the release driver whose SHA-256 it pins (published since v0.2.0: put the release's `corten-driver-<target>` beside `cargo-corten` or point `CORTEN_DRIVER` at it, and install the nightly the checker names; `docs/gates/phase-6.md`, the prebuilt-driver row). A crate with dependencies also needs a dependency policy: dependencies are refused unless the operator admits them ([`crates/cargo-corten/README.md`](crates/cargo-corten/README.md), "Dependency policy"). Measured from a fresh clone to a passing check of a `cargo new` crate: 102 to 141 s on Linux in a `rust:1.99.1` container and 14 to 19 s on macOS with the toolchains already installed, building the driver; 105 to 115 s and 13 s with the v0.2.0 release driver, most of the Linux time spent building `corten-sandbox` ([`docs/gates/phase-6.md`](docs/gates/phase-6.md), "Developer friction").
+`scripts/build-driver.sh` installs the nightly that `crates/corten-lints` pins, with `rustc-dev`, on first use. A driver you build is no release binary, so the checker takes it only through `--unpinned-driver` and says so on every run; without the flag it accepts only the release driver whose SHA-256 it pins (attached to v0.2.0; v0.2.1 uses the same ones: put that release's `corten-driver-<target>` beside `cargo-corten` or point `CORTEN_DRIVER` at it, and install the nightly the checker names; `docs/gates/phase-6.md`, the prebuilt-driver row). A crate with dependencies also needs a dependency policy: dependencies are refused unless the operator admits them ([`crates/cargo-corten/README.md`](crates/cargo-corten/README.md), "Dependency policy"). Measured from a fresh clone to a passing check of a `cargo new` crate: 102 to 141 s on Linux in a `rust:1.99.1` container and 14 to 19 s on macOS with the toolchains already installed, building the driver; 105 to 115 s and 13 s with the v0.2.0 release driver, most of the Linux time spent building `corten-sandbox` ([`docs/gates/phase-6.md`](docs/gates/phase-6.md), "Developer friction").
 
 ### In CI: the GitHub Action
 
@@ -137,7 +137,7 @@ jobs:
           dep-policy: corten-dep-policy    # needed if the crate has dependencies
 ```
 
-The action builds `cargo-corten`, `corten-sandbox` and the lint driver from its own checkout and lockfile on every run; it does not use the prebuilt driver that releases carry since v0.2.0. Its other inputs are `manifest-path`, `allow-deps` and `out-dir` (descriptions in `action.yml`). The provenance from `build` is unsigned: sign it in a later step of your workflow. CI tests it on `ubuntu-24.04` only (the "Action self-test" step in [`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
+The action builds `cargo-corten`, `corten-sandbox` and the lint driver from its own checkout and lockfile on every run; it does not use the prebuilt driver attached to v0.2.0. Its other inputs are `manifest-path`, `allow-deps` and `out-dir` (descriptions in `action.yml`). The provenance from `build` is unsigned: sign it in a later step of your workflow. CI tests it on `ubuntu-24.04` only (the "Action self-test" step in [`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
 
 ## Building
 
