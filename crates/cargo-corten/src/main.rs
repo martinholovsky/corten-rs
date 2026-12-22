@@ -1,25 +1,26 @@
 //! `cargo corten`: builds a crate under the Corten profile.
 //!
-//! Exit status: 0 when the check passes, 1 when it fails (a dependency the
-//! policy refuses, a profile rule, or an ordinary compile error), 2 for a
-//! usage or environment error.
+//! Exit status: 0 when the check passes (or `fix` finished), 1 when it fails
+//! (a dependency the policy refuses, a profile rule, or an ordinary compile
+//! error), 2 for a usage or environment error.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, BufRead, IsTerminal, Write};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cargo_corten::dep_policy::{self, DepPolicy};
 use cargo_corten::explain;
+use cargo_corten::fix::{self, Edit, Flagged};
 use cargo_corten::json::Json;
 use cargo_corten::provenance::{Artifact, BuildFacts};
 use cargo_corten::{
-    BuildSandbox, Toolchain, build_command, check_command, check_rustc_version, deps, lint_command,
-    metadata_command, profile, profile_rustflags, provenance, sha256, vendor_command,
+    BuildSandbox, Toolchain, build_command, check_command, check_rustc_version, deps, fix_command,
+    lint_command, metadata_command, profile, profile_rustflags, provenance, sha256, vendor_command,
 };
 
 const USAGE: &str = "\
@@ -29,6 +30,12 @@ Usage: cargo corten check [--manifest-path <PATH>] [--dep-policy <FILE>] [--allo
                           [--unpinned-driver <PATH>]
        cargo corten build [--manifest-path <PATH>] [--dep-policy <FILE>] [--allow-dep <NAME>]...
                           [--unpinned-driver <PATH>] [--sbom <FILE>] [--provenance <FILE>]
+       cargo corten fix [--manifest-path <PATH>] [--dep-policy <FILE>] [--allow-dep <NAME>]...
+                        [--apply]
+
+`fix` lists the rewrites that need no decision from you: a cast that loses
+nothing (`x as u64` to `u64::from(x)`) and a `dbg!` left in. With --apply it
+writes them to the workspace's sources. It verifies nothing: run `check` after.
 
 `build` builds --release --locked --offline inside corten-sandbox (Linux):
 no network, sources and toolchain read-only, only the target directory
@@ -51,10 +58,12 @@ Options:
                               found through CORTEN_DRIVER or beside cargo-corten.
                               Warned on every run.
       --provenance <FILE>     build: write an unsigned in-toto/SLSA provenance statement
+      --apply                 fix: write the changes (default: only list them)
   -h, --help                  Print help
   -V, --version               Print version
 
-Exit status: 0 passed, 1 refused or failed to build, 2 usage or environment error.
+Exit status: 0 passed (fix: finished, with or without changes), 1 refused or
+failed to build, 2 usage or environment error.
 ";
 
 const EXIT_FAILED: u8 = 1;
@@ -86,6 +95,12 @@ enum Invocation {
         sbom: Option<PathBuf>,
         provenance: Option<PathBuf>,
     },
+    Fix {
+        manifest_path: Option<PathBuf>,
+        dep_policy: Option<PathBuf>,
+        allow_deps: Vec<String>,
+        apply: bool,
+    },
 }
 
 fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String> {
@@ -101,6 +116,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
     let mut sbom = None;
     let mut provenance = None;
     let mut unpinned_driver = None;
+    let mut apply = false;
     while let Some(arg) = args.next() {
         let Some(text) = arg.to_str() else {
             return Err(format!("unexpected argument {}", arg.display()));
@@ -145,11 +161,22 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
                     args.next().ok_or("--provenance needs a file")?,
                 ));
             }
-            "check" | "build" if subcommand.is_none() => subcommand = Some(text.to_owned()),
+            "--apply" => apply = true,
+            "check" | "build" | "fix" if subcommand.is_none() => subcommand = Some(text.to_owned()),
             _ => return Err(format!("unexpected argument '{text}'")),
         }
     }
     match subcommand.as_deref() {
+        Some("check" | "build") if apply => Err("--apply belongs to `fix`".to_owned()),
+        Some("fix") if sbom.is_some() || provenance.is_some() || unpinned_driver.is_some() => {
+            Err("--sbom, --provenance and --unpinned-driver do not belong to `fix`".to_owned())
+        }
+        Some("fix") => Ok(Invocation::Fix {
+            manifest_path,
+            dep_policy,
+            allow_deps,
+            apply,
+        }),
         Some("check") if sbom.is_none() && provenance.is_none() => Ok(Invocation::Check {
             manifest_path,
             dep_policy,
@@ -165,7 +192,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String>
             sbom,
             provenance,
         }),
-        None => Err("missing subcommand: `check` or `build`".to_owned()),
+        None => Err("missing subcommand: `check`, `build` or `fix`".to_owned()),
     }
 }
 
@@ -594,6 +621,25 @@ fn hermetic_build(req: &BuildRequest<'_>) -> Result<(), String> {
     Ok(())
 }
 
+/// Where a check or fix pass runs. On Linux that is inside the sandbox, as
+/// for the build: build scripts and procedural macros execute during a check.
+/// Elsewhere there is no sandbox, and this says so.
+fn platform_sandbox(
+    toolchain: &Toolchain,
+    manifest_path: Option<&Path>,
+    conf: &ConfDir,
+    metadata: &Json,
+) -> Result<(Option<BuildSandbox>, Option<VendorRoot>), String> {
+    if cfg!(target_os = "linux") {
+        let (plan, root) = prepare_sandbox(toolchain, manifest_path, conf.path(), metadata, false)?;
+        return Ok((Some(plan), Some(root)));
+    }
+    eprintln!(
+        "warning: no sandbox on this platform: build scripts and procedural macros run with your privileges"
+    );
+    Ok((None, None))
+}
+
 /// `cargo corten check` after the dependency policy passed.
 fn run_check(
     toolchain: &Toolchain,
@@ -602,23 +648,13 @@ fn run_check(
     metadata: &Json,
     unpinned_driver: Option<&Path>,
 ) -> ExitCode {
-    // On Linux the check runs inside the sandbox, as the build does: build
-    // scripts and procedural macros execute during a check. Elsewhere there
-    // is no sandbox, and the check says so.
-    let (plan, _vendor_root) = if cfg!(target_os = "linux") {
-        match prepare_sandbox(toolchain, manifest_path, conf.path(), metadata, false) {
-            Ok((plan, root)) => (Some(plan), Some(root)),
-            Err(e) => {
-                // Fail closed: no sandbox, no check.
-                eprintln!("cargo corten check: {e}");
-                return ExitCode::from(EXIT_FAILED);
-            }
+    let (plan, _vendor_root) = match platform_sandbox(toolchain, manifest_path, conf, metadata) {
+        Ok(sandbox) => sandbox,
+        Err(e) => {
+            // Fail closed: no sandbox, no check.
+            eprintln!("cargo corten check: {e}");
+            return ExitCode::from(EXIT_FAILED);
         }
-    } else {
-        eprintln!(
-            "warning: no sandbox on this platform: build scripts and procedural macros run with your privileges"
-        );
-        (None, None)
     };
     let mut command = match check_command(toolchain, manifest_path, conf.path(), plan.as_ref()) {
         Ok(command) => command,
@@ -669,6 +705,272 @@ fn run_check(
             ExitCode::from(EXIT_FAILED)
         }
     }
+}
+
+/// Passes `fix` makes at most; a nested cast needs one per level.
+const MAX_FIX_PASSES: usize = 8;
+
+/// Largest source file `fix` rewrites.
+const MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// What one `fix` pass found.
+struct Scan {
+    edits: BTreeSet<Edit>,
+    /// Flagged places left to the author: inside a macro, or a suggestion
+    /// that is not the expected rewrite.
+    by_hand: usize,
+}
+
+/// `cargo corten fix` after the dependency policy passed.
+fn run_fix(
+    toolchain: &Toolchain,
+    manifest_path: Option<&Path>,
+    conf: &ConfDir,
+    metadata: &Json,
+    write: bool,
+) -> Result<(), String> {
+    let (plan, _vendor_root) = platform_sandbox(toolchain, manifest_path, conf, metadata)?;
+    let canonical = |key| -> Result<PathBuf, String> {
+        let dir = str_field(metadata, key)?;
+        // A target directory that does not exist yet holds no source.
+        Ok(fs::canonicalize(dir).unwrap_or_else(|_| PathBuf::from(dir)))
+    };
+    let root = canonical("workspace_root")?;
+    let target = canonical("target_directory")?;
+    let pass_target = PathBuf::from(str_field(metadata, "target_directory")?).join("corten-fix");
+    let scan = || -> Result<Scan, String> {
+        if let Some(p) = &plan {
+            p.fresh_cargo_home()?;
+        }
+        let mut cmd = fix_command(
+            toolchain,
+            manifest_path,
+            conf.path(),
+            &pass_target,
+            plan.as_ref(),
+        )
+        .map_err(|e| e.to_string())?;
+        fix_scan(&mut cmd, metadata, &root, &target)
+    };
+    let mut found = scan()?;
+    let mut applied: usize = 0;
+    let mut files = BTreeSet::new();
+    let mut waiting = 0;
+    for _ in 0..MAX_FIX_PASSES {
+        let (edits, rest) = fix::without_overlaps(std::mem::take(&mut found.edits));
+        waiting = rest;
+        if edits.is_empty() {
+            break;
+        }
+        applied = applied.saturating_add(edits.len());
+        let mut by_file: BTreeMap<PathBuf, Vec<Edit>> = BTreeMap::new();
+        for edit in edits {
+            by_file.entry(edit.file.clone()).or_default().push(edit);
+        }
+        let mut undo = Vec::new();
+        for (file, edits) in &by_file {
+            let before = read_source(file).map_err(|e| restore(&undo, &e))?;
+            let shown = file.strip_prefix(&root).unwrap_or(file);
+            print_edits(shown, &before, edits);
+            files.insert(file.clone());
+            if write {
+                let written = fix::apply(&before, edits)
+                    .ok_or_else(|| format!("{} changed while fixing it", file.display()))
+                    .and_then(|after| replace_file(file, &after));
+                written.map_err(|e| restore(&undo, &e))?;
+                undo.push((file.clone(), before));
+            }
+        }
+        if !write {
+            break;
+        }
+        // The next pass is also the check that these edits compile.
+        found = scan().map_err(|e| restore(&undo, &e))?;
+    }
+    let verb = if write { "applied" } else { "to apply" };
+    eprintln!(
+        "cargo corten fix: {applied} change(s) {verb} in {} file(s)",
+        files.len()
+    );
+    if waiting > 0 {
+        eprintln!("  {waiting} more inside those (nested), made in a later pass");
+    }
+    if found.by_hand > 0 {
+        eprintln!(
+            "  {} place(s) flagged but not rewritten (inside a macro, for example): change them by hand",
+            found.by_hand
+        );
+    }
+    if !write && applied > 0 {
+        eprintln!("Nothing was written; run again with --apply to write them.");
+    }
+    eprintln!(
+        "This is not a check. A cast that can lose its value and unchecked arithmetic need your decision and are not rewritten; run `cargo corten check` to see what is left."
+    );
+    Ok(())
+}
+
+/// Runs one compile pass and collects what the fixable lints flagged in
+/// `root`'s sources. An error when the crate does not compile, with the
+/// compiler's own errors printed.
+fn fix_scan(
+    cmd: &mut Command,
+    metadata: &Json,
+    root: &Path,
+    target: &Path,
+) -> Result<Scan, String> {
+    let members: BTreeSet<&str> = metadata
+        .get("workspace_members")
+        .and_then(Json::as_array)
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(Json::as_str)
+        .collect();
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot run the pass: {e}"))?;
+    let mut out = Vec::new();
+    let limit = u64::try_from(MAX_METADATA_BYTES).unwrap_or(u64::MAX);
+    let read = child
+        .stdout
+        .take()
+        .map_or(Ok(0), |pipe| pipe.take(limit).read_to_end(&mut out));
+    // The pipe is closed here, so a child past the limit ends; no child
+    // outlives this call.
+    let status = child.wait().map_err(|e| format!("cannot wait: {e}"))?;
+    read.map_err(|e| format!("cannot read the compiler's messages: {e}"))?;
+    if out.len() >= MAX_METADATA_BYTES {
+        return Err("the compiler's messages are too large".to_owned());
+    }
+    let mut flagged = BTreeSet::new();
+    let mut errors = BTreeSet::new();
+    for line in String::from_utf8_lossy(&out).lines() {
+        // A procedural macro's own output shares this stream; what is not
+        // JSON is not a compiler message.
+        let Ok(message) = Json::parse(line) else {
+            continue;
+        };
+        flagged.extend(fix::flagged_in(&message, &members));
+        let diagnostic = message.get("message");
+        let field = |key| diagnostic.and_then(|m| m.get(key)).and_then(Json::as_str);
+        if field("level") == Some("error") {
+            errors.extend(field("rendered").map(fix::printable));
+        }
+    }
+    if !status.success() {
+        for error in errors {
+            eprint!("{error}");
+        }
+        return Err(format!(
+            "the crate must compile before its casts can be read ({status})"
+        ));
+    }
+    let mut scan = Scan {
+        edits: BTreeSet::new(),
+        by_hand: 0,
+    };
+    for place in flagged {
+        match fix_edit(&place, root, target) {
+            Some(edit) => {
+                scan.edits.insert(edit);
+            }
+            None => scan.by_hand = scan.by_hand.saturating_add(1),
+        }
+    }
+    Ok(scan)
+}
+
+/// The edit for one flagged place, or `None` when it is the author's: no
+/// machine-applicable suggestion, a file that is not a Rust source of this
+/// workspace (generated code in the target directory included), or a
+/// suggestion that is not the rewrite derived from the source.
+fn fix_edit(place: &Flagged, root: &Path, target: &Path) -> Option<Edit> {
+    let suggestion = place.suggestion.as_ref()?;
+    // Resolved first, so neither `..` nor a symlink leads out of the root.
+    let file = fs::canonicalize(root.join(&place.file)).ok()?;
+    if !file.starts_with(root)
+        || file.starts_with(target)
+        || file.extension().is_none_or(|e| e != "rs")
+    {
+        return None;
+    }
+    let text = read_source(&file).ok()?;
+    let original = text.get(place.start..place.end)?;
+    fix::is_expected(place.lint, original, suggestion).then(|| Edit {
+        file,
+        start: place.start,
+        end: place.end,
+        replacement: suggestion.clone(),
+    })
+}
+
+fn read_source(file: &Path) -> Result<String, String> {
+    let error = |e: io::Error| format!("{}: {e}", file.display());
+    if fs::metadata(file).map_err(error)?.len() > MAX_SOURCE_BYTES {
+        return Err(format!(
+            "{}: larger than {MAX_SOURCE_BYTES} bytes",
+            file.display()
+        ));
+    }
+    fs::read_to_string(file).map_err(error)
+}
+
+/// One line per edit on standard output: `FILE:LINE: OLD -> NEW`.
+fn print_edits(file: &Path, text: &str, edits: &[Edit]) {
+    let mut stdout = io::stdout().lock();
+    for edit in edits {
+        let line = text
+            .get(..edit.start)
+            .map_or(0, |t| t.matches('\n').count())
+            .saturating_add(1);
+        let old = text.get(edit.start..edit.end).unwrap_or_default();
+        // A closed pipe (`| head`) must not stop the edits.
+        let _ignored = writeln!(
+            stdout,
+            "{}:{line}: {} -> {}",
+            fix::printable(&file.display().to_string()),
+            fix::printable(old),
+            fix::printable(&edit.replacement)
+        );
+    }
+}
+
+/// Writes `text` beside `file` and renames it over it, keeping the mode, so
+/// an interrupted run leaves the old file or the new one.
+fn replace_file(file: &Path, text: &str) -> Result<(), String> {
+    let temp = file.with_extension(format!("rs.corten-fix-{}", std::process::id()));
+    let write = || -> io::Result<()> {
+        let mut out = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        out.set_permissions(fs::metadata(file)?.permissions())?;
+        out.write_all(text.as_bytes())?;
+        out.sync_all()?;
+        fs::rename(&temp, file)
+    };
+    write().map_err(|e| {
+        let left = match fs::remove_file(&temp) {
+            Err(r) if r.kind() != io::ErrorKind::NotFound => {
+                format!(" (and {} remains: {r})", temp.display())
+            }
+            _ => String::new(),
+        };
+        format!("{}: {e}{left}", file.display())
+    })
+}
+
+/// Puts back the files of a pass that failed with `cause`; returns the
+/// message to report.
+fn restore(undo: &[(PathBuf, String)], cause: &str) -> String {
+    let mut message = format!("{cause}; the last pass's changes were undone");
+    for (file, before) in undo {
+        if let Err(e) = replace_file(file, before) {
+            message = format!("{message}\nerror: could not restore {e}");
+        }
+    }
+    message
 }
 
 /// Runs a compile pass with its standard error passed through line by line,
@@ -935,14 +1237,25 @@ fn rustc_supported(toolchain: &Toolchain) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-/// What a `check` or `build` invocation asks for.
+/// The subcommand of a [`Request`], with what only it takes.
+enum Action {
+    Check,
+    Build {
+        sbom: Option<PathBuf>,
+        provenance: Option<PathBuf>,
+    },
+    Fix {
+        apply: bool,
+    },
+}
+
+/// What a `check`, `build` or `fix` invocation asks for.
 struct Request {
     manifest_path: Option<PathBuf>,
     dep_policy: Option<PathBuf>,
     allow_deps: Vec<String>,
     unpinned_driver: Option<PathBuf>,
-    /// `build`'s SBOM and provenance paths; `None` for `check`.
-    build: Option<(Option<PathBuf>, Option<PathBuf>)>,
+    action: Action,
 }
 
 /// The request to run, or `None` after printing help or the version.
@@ -966,7 +1279,7 @@ fn request(invocation: Invocation) -> Option<Request> {
             dep_policy,
             allow_deps,
             unpinned_driver,
-            build: None,
+            action: Action::Check,
         }),
         Invocation::Build {
             manifest_path,
@@ -980,7 +1293,19 @@ fn request(invocation: Invocation) -> Option<Request> {
             dep_policy,
             allow_deps,
             unpinned_driver,
-            build: Some((sbom, provenance)),
+            action: Action::Build { sbom, provenance },
+        }),
+        Invocation::Fix {
+            manifest_path,
+            dep_policy,
+            allow_deps,
+            apply,
+        } => Some(Request {
+            manifest_path,
+            dep_policy,
+            allow_deps,
+            unpinned_driver: None,
+            action: Action::Fix { apply },
         }),
     }
 }
@@ -998,7 +1323,7 @@ fn main() -> ExitCode {
         dep_policy,
         allow_deps,
         unpinned_driver,
-        build,
+        action,
     }) = request(invocation)
     else {
         return ExitCode::SUCCESS;
@@ -1043,31 +1368,46 @@ fn main() -> ExitCode {
             return ExitCode::from(EXIT_FAILED);
         }
     };
-    if let Some((sbom, provenance)) = build {
-        let req = BuildRequest {
-            toolchain: &toolchain,
-            manifest_path: manifest_path.as_deref(),
-            conf: conf.path(),
-            metadata: &metadata,
-            unpinned_driver: unpinned_driver.as_deref(),
-            sbom: sbom.as_deref(),
-            provenance: provenance.as_deref(),
-        };
-        return match hermetic_build(&req) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("cargo corten build: {e}");
-                ExitCode::from(EXIT_FAILED)
-            }
-        };
+    let (name, result) = match action {
+        Action::Check => {
+            return run_check(
+                &toolchain,
+                manifest_path.as_deref(),
+                &conf,
+                &metadata,
+                unpinned_driver.as_deref(),
+            );
+        }
+        Action::Build { sbom, provenance } => (
+            "build",
+            hermetic_build(&BuildRequest {
+                toolchain: &toolchain,
+                manifest_path: manifest_path.as_deref(),
+                conf: conf.path(),
+                metadata: &metadata,
+                unpinned_driver: unpinned_driver.as_deref(),
+                sbom: sbom.as_deref(),
+                provenance: provenance.as_deref(),
+            }),
+        ),
+        Action::Fix { apply } => (
+            "fix",
+            run_fix(
+                &toolchain,
+                manifest_path.as_deref(),
+                &conf,
+                &metadata,
+                apply,
+            ),
+        ),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("cargo corten {name}: {e}");
+            ExitCode::from(EXIT_FAILED)
+        }
     }
-    run_check(
-        &toolchain,
-        manifest_path.as_deref(),
-        &conf,
-        &metadata,
-        unpinned_driver.as_deref(),
-    )
 }
 
 #[cfg(test)]
@@ -1165,6 +1505,64 @@ mod tests {
         };
         assert_eq!(unpinned_driver, Some(PathBuf::from("/d/corten-driver")));
         assert!(run(&["check", "--unpinned-driver"]).is_err());
+    }
+
+    #[test]
+    fn fix_only_lists_unless_told_to_apply() {
+        for (args, expected) in [
+            (&["corten", "fix"][..], false),
+            (&["fix", "--apply"][..], true),
+        ] {
+            let Ok(Invocation::Fix { apply, .. }) = run(args) else {
+                panic!("did not parse {args:?}");
+            };
+            assert_eq!(apply, expected);
+        }
+        assert!(run(&["check", "--apply"]).is_err());
+        assert!(run(&["build", "--apply"]).is_err());
+        assert!(run(&["fix", "--unpinned-driver", "/d"]).is_err());
+        assert!(run(&["fix", "--sbom", "s.json"]).is_err());
+    }
+
+    #[test]
+    fn fix_edits_only_rust_sources_inside_the_workspace() {
+        let t = vendor_test_dir("fix-edit");
+        let base = fs::canonicalize(&t).unwrap();
+        let (root, target) = (base.join("ws"), base.join("ws/target"));
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        let text = "a as u32";
+        for file in [
+            "ws/src/in.rs",
+            "ws/src/in.txt",
+            "ws/target/gen.rs",
+            "out.rs",
+        ] {
+            fs::write(base.join(file), text).unwrap();
+        }
+        std::os::unix::fs::symlink(base.join("out.rs"), root.join("src/link.rs")).unwrap();
+        let edit = |file: &str| {
+            let place = Flagged {
+                file: file.to_owned(),
+                start: 0,
+                end: text.len(),
+                lint: fix::LOSSLESS_CAST,
+                suggestion: Some("u32::from(a)".to_owned()),
+            };
+            fix_edit(&place, &root, &target)
+        };
+        assert!(edit("src/in.rs").is_some());
+        for refused in [
+            "src/in.txt",
+            "target/gen.rs",
+            "../out.rs",
+            "src/link.rs",
+            "src/missing.rs",
+        ] {
+            assert_eq!(edit(refused), None, "{refused}");
+        }
+        assert_eq!(edit(base.join("out.rs").to_str().unwrap()), None);
+        fs::remove_dir_all(&t).unwrap();
     }
 
     #[test]

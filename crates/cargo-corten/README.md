@@ -13,6 +13,7 @@
 $ cargo install --path crates/cargo-corten --locked
 $ cargo corten check                         # in the crate to check
 $ cargo corten check --manifest-path path/to/Cargo.toml
+$ cargo corten fix                           # list safe rewrites; --apply writes them
 $ cargo corten build --sbom sbom.json --provenance provenance.json   # Linux
 ```
 
@@ -20,9 +21,20 @@ It runs `cargo check --workspace --all-targets` with `clippy-driver` wrapping ev
 
 Errors teach: each ban's reason names the weakness with its CWE and the fix, and after a refused pass the checker prints, for every forbidden lint that fired (rustc, Clippy or `corten-driver`), the weakness it guards against and how to fix it ([`src/explain.rs`](src/explain.rs); a test fails when a forbidden lint has no entry). To find them it reads cargo's standard error and passes it through line by line.
 
+## Safe rewrites (`cargo corten fix`)
+
+`cargo corten fix` lists the changes that need no decision from the author, one `FILE:LINE: OLD -> NEW` per line on standard output, and writes them only with `--apply`:
+
+- a cast that loses nothing, `x as u64` to `u64::from(x)` (`clippy::cast_lossless`);
+- a `dbg!(x)` left in, to `x` (`clippy::dbg_macro`).
+
+Not rewritten, on purpose: a cast that can lose its value (`try_from`) and unchecked arithmetic (`checked_add`), because both return a `Result` or an `Option` and what happens on overflow is the author's choice; and mixed operator precedence, because Clippy's fix adds the parentheses that silence CWE-783 without anyone reading the expression. A cast inside a macro is counted and left to the author, and `usize::from(u8)` is not offered (Clippy does not suggest it).
+
+It applies the same dependency policy and, on Linux, the same sandbox as `check`; the checker itself writes the sources, outside the sandbox. A procedural macro can print to the stream the compiler's messages arrive on, so a message is used only as a location: the replacement must equal the one derived from the source text, and the file must be a `.rs` file inside the workspace and outside the target directory ([`src/fix.rs`](src/fix.rs)). A forged message can therefore choose which `as` or `dbg!` text is rewritten, never what is written. After each pass the crate is compiled again, and a pass that no longer compiles is undone. Exit status: 0 finished, with or without changes; 1 refused or did not compile; 2 usage or environment error. It is not a check: run `cargo corten check` after it.
+
 ## Dependency policy (layer 3)
 
-Before building, both subcommands read `cargo metadata` and refuse:
+Before building, the subcommands read `cargo metadata` and refuse:
 
 - a reachable dependency (a direct dependency of a local package, or one a reachable package re-exports) that the operator's dependency policy does not admit: **dependencies are refused by default** (since 2026-10-28, [`docs/gates/phase-5.md`](../../docs/gates/phase-5.md));
 - a package on the ban list ([`src/deps.rs`](src/deps.rs): backtracking regex engines, `libxml`);
