@@ -4,6 +4,10 @@ Newest first. Releases are tags signed with the maintainer's OpenPGP key; verify
 
 ## Unreleased
 
+## v0.2.1 (2026-12-22)
+
+A security release: upgrade from v0.1.0 and v0.2.0, in which a checked repository can run a program with the operator's privileges outside the sandbox (below). It also adds `cargo corten fix`. **Two changes can need action when upgrading:** a repository that sets a registry credential provider is refused until the operator has that setting in `$CARGO_HOME/config.toml`, and a workflow that ran `cargo corten` or `corten-sandbox` by bare name in a step after the action must call the action again or use the full path. The lints are unchanged since v0.2.0; the `corten-driver` binaries are rebuilt for this version, and each `cargo-corten` accepts only the binaries its own release pins. The workspace crates and the lint driver are versioned 0.2.1.
+
 ### Security
 
 - **A checked repository could run a program with the operator's privileges, outside the sandbox and before the dependency policy** (2026-12-22; v0.1.0 and v0.2.0 are affected). `cargo metadata` and `cargo vendor` run outside the sandbox, and cargo acts on `.cargo/config.toml` during them: it ran a registry's `credential-provider`, and loaded a library named in `[env]` (`LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`) into the compiler. `check`, `build` and `fix` now read the merged configuration first, refuse a credential provider the operator's own configuration does not have, and blank the repository's `[env]` entries for those two steps. **A repository that sets a credential provider for its private registry must have it moved to the operator's `$CARGO_HOME/config.toml`.** Details in `crates/cargo-corten/README.md`, "What it overrides".
