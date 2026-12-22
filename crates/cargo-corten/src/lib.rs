@@ -10,6 +10,7 @@ pub mod dep_policy;
 pub mod deps;
 pub mod driver;
 pub mod explain;
+pub mod fix;
 pub mod json;
 pub mod profile;
 pub mod provenance;
@@ -355,6 +356,53 @@ pub fn check_command(
         Some(s) => sandboxed(&inner, s, conf_dir),
     };
     cmd.args(["check", "--workspace", "--all-targets"]);
+    if sandbox.is_some() {
+        cmd.args(["--locked", "--offline"]);
+    }
+    if let Some(path) = manifest_path {
+        cmd.arg(manifest_arg(path));
+    }
+    Ok(cmd)
+}
+
+/// The compile pass `cargo corten fix` reads suggestions from: `cargo check`
+/// with Clippy and JSON messages on standard output, writing to `target_dir`
+/// (its flags differ from the check's, so sharing artifacts would rebuild
+/// both). It judges nothing: the profile's `forbid`s are left out, because
+/// one refused crate stops cargo before it reaches the crates that depend on
+/// it. The fixable lints are forced on over any in-source `allow`, and every
+/// other lint is capped at a warning over any in-source `deny`.
+/// `[build] warnings = "deny"` needs no override: cargo does not apply it
+/// with JSON messages (measured on 1.99.1, 2026-12-22).
+/// With `sandbox`, it runs there, as [`check_command`] does.
+///
+/// # Errors
+///
+/// As [`check_command`].
+pub fn fix_command(
+    toolchain: &Toolchain,
+    manifest_path: Option<&Path>,
+    conf_dir: &Path,
+    target_dir: &Path,
+    sandbox: Option<&BuildSandbox>,
+) -> Result<Command, ConfDirError> {
+    let mut inner = pinned_cargo(toolchain, conf_dir)?;
+    let mut flags = vec!["--cap-lints", "warn"];
+    for lint in fix::FIXABLE {
+        flags.push("--force-warn");
+        flags.push(lint);
+    }
+    inner.env(
+        "CARGO_ENCODED_RUSTFLAGS",
+        flags.join(ENCODED_FLAG_SEPARATOR),
+    );
+    let mut cmd = match sandbox {
+        None => inner,
+        Some(s) => sandboxed(&inner, s, conf_dir),
+    };
+    cmd.args(["check", "--workspace", "--all-targets"])
+        .args(["--message-format=json", "--target-dir"])
+        .arg(target_dir);
     if sandbox.is_some() {
         cmd.args(["--locked", "--offline"]);
     }

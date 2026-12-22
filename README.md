@@ -92,7 +92,7 @@ A rule only holds if the check that enforces it runs somewhere the code's author
 | [`corpus/`](corpus) | Compile-fail corpus: per E row, programs exhibiting the weakness and a matched benign program |
 | [`docs/tcb.md`](docs/tcb.md) | What every E claim trusts, the fail-closed rule, and the enumerated implementation-defined behaviour |
 | [`ledger/NOTICE`](ledger/NOTICE) | MITRE CWE copyright and licence |
-| [`crates/cargo-corten`](crates/cargo-corten) | `cargo corten check`: builds a crate with flags the checker supplies itself, plus the dependency policy; `cargo corten build`: the sandboxed build with SBOM and provenance. Its README lists what it overrides and its known gaps |
+| [`crates/cargo-corten`](crates/cargo-corten) | `cargo corten check`: builds a crate with flags the checker supplies itself, plus the dependency policy; `cargo corten build`: the sandboxed build with SBOM and provenance; `cargo corten fix`: the rewrites that need no decision. Its README lists what it overrides and its known gaps |
 | [`crates/corten-corpus`](crates/corten-corpus) | Runs the corpus; reports detection beside false rejection and marks verified rows |
 | [`crates/corten-ledger`](crates/corten-ledger) | `corten-ledger check` (the ledger gate, run in CI) and `corten-ledger totals` |
 | [`crates/corten-std`](crates/corten-std) | The capability prelude: `DirCap`, typed sinks, `Secret`, the signed manifest, and the `listen` grant's authenticated listener |
@@ -123,7 +123,7 @@ $ cd path/to/your-crate && cargo corten check --unpinned-driver "$driver"
 
 ### In CI: the GitHub Action
 
-The same check runs in a GitHub Actions workflow through this repository's [`action.yml`](action.yml). It is not listed on the GitHub Marketplace: call it by repository path, pinned to a full commit SHA (or, once releases exist, a signed version tag such as `v0.1.0`; tags are never moved):
+The same check runs in a GitHub Actions workflow through this repository's [`action.yml`](action.yml). It is not listed on the GitHub Marketplace: call it by repository path, pinned to a full commit SHA (or to a signed version tag such as `v0.2.0`; tags are never moved):
 
 ```yaml
 jobs:
@@ -137,7 +137,7 @@ jobs:
           dep-policy: corten-dep-policy    # needed if the crate has dependencies
 ```
 
-The action builds `cargo-corten`, `corten-sandbox` and the lint driver from its own checkout and lockfile on every run (there are no prebuilt binaries yet). Its other inputs are `manifest-path`, `allow-deps` and `out-dir` (descriptions in `action.yml`). The provenance from `build` is unsigned: sign it in a later step of your workflow. CI tests it on `ubuntu-24.04` only (the "Action self-test" step in [`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
+The action builds `cargo-corten`, `corten-sandbox` and the lint driver from its own checkout and lockfile on every run; it does not use the prebuilt driver that releases carry since v0.2.0. Its other inputs are `manifest-path`, `allow-deps` and `out-dir` (descriptions in `action.yml`). The provenance from `build` is unsigned: sign it in a later step of your workflow. CI tests it on `ubuntu-24.04` only (the "Action self-test" step in [`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
 
 ## Building
 
@@ -160,7 +160,7 @@ $ cargo build -p cargo-corten && cargo run -p corten-corpus -- --checker target/
 Phase 6 is under way; its open items, with what starts each one, are in [`docs/gates/phase-6.md`](docs/gates/phase-6.md) ("Remaining work"). The ones where outside help counts most:
 
 - **Review the encoders and `corten_std::crypto`.** 31 eliminations (26 encoder rows, 5 cryptography rows) pass their corpus cases and wait for a review by someone other than their author before they count as verified (AGENTS.md rule 1). The owner decided on one external audit covering all of them; the hand-over starts at [`docs/gates/encoder-prereview.md`](docs/gates/encoder-prereview.md).
-- **Authorization and authentication as proof types** (strategy 2), in progress: `corten_std::authz` and protected directories are built, and CWE-862, 306, 288, 638 and 639 are eliminated and verified for protected grants; the exchange gateway for phishing-resistant sign-in is built and passes its end-to-end test against Keycloak, while its integration with a Corten program waits for batch 6's listener ([`docs/gates/phase-6.md`](docs/gates/phase-6.md), batch 4). The design note is [`docs/gates/authz-proposal.md`](docs/gates/authz-proposal.md), and six of its rows are elimination candidates.
+- **Authorization and authentication as proof types** (strategy 2), in progress: `corten_std::authz` and protected directories are built, and CWE-862, 306, 288, 638 and 639 are eliminated and verified for protected grants; the exchange gateway for phishing-resistant sign-in is built and passes its end-to-end test against Keycloak, and a Corten program receives its requests through the `listen` grant ([`docs/gates/phase-6.md`](docs/gates/phase-6.md), batch 4). The design note is [`docs/gates/authz-proposal.md`](docs/gates/authz-proposal.md), and six of its rows are elimination candidates.
 - **The batches not started**: labels on errors and logs (strategy 9), resource budgets and safe deserialization (strategies 3 and 4), and web types, credentials and strict parsers (batch 6), each listed in [`docs/residual-mitigation.md`](docs/residual-mitigation.md).
 - **Corpus cases**: a program that exhibits a weakness Corten claims to eliminate and still builds is the most useful bug report there is ([`corpus/README.md`](corpus/README.md)).
 

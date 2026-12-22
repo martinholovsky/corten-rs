@@ -64,7 +64,7 @@ pub const EXPLANATIONS: &[Explanation] = &[
     e(
         "clippy::as_conversions",
         "an incorrect type conversion (CWE-704)",
-        "`From` or `TryFrom`: `u64::from(x)`, `u8::try_from(x)?`",
+        "`From` or `TryFrom`: `u64::from(x)`, `u8::try_from(x)?`; `cargo corten fix` rewrites the casts that lose nothing",
     ),
     e(
         "clippy::let_underscore_must_use",
@@ -94,7 +94,7 @@ pub const EXPLANATIONS: &[Explanation] = &[
     e(
         "clippy::dbg_macro",
         "active debug code (CWE-489)",
-        "remove the `dbg!`",
+        "remove the `dbg!` (`cargo corten fix` does it)",
     ),
     e(
         "clippy::todo",
