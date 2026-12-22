@@ -20,7 +20,7 @@ It's measured against all 944 weaknesses in MITRE's CWE catalogue. The target is
 
 - **Not a new language.** It's Rust with a stricter profile.
 - **Not "bulletproof".** It can enforce a wrong policy perfectly. Authorization rules, business logic and requirements are still your job.
-- **Not finished.** Phases 0 to 5 are implemented and Phase 6 is in progress; the Phase 1 to 3 gates are only partly passed, Phase 4's mechanisms back C rows only, and releases are signed tags: v0.1.0 (no prebuilt binaries) and v0.2.0, which attaches prebuilt `corten-driver` binaries for Linux x86_64 and macOS (arm64 and x86_64) that `cargo-corten` pins by SHA-256.
+- **Not finished.** Phases 0 to 5 are implemented and Phase 6 is in progress; the Phase 1 to 3 gates are only partly passed, Phase 4's mechanisms back C rows only, and releases are signed tags: v0.1.0 (no prebuilt binaries), v0.2.0 and v0.2.1 (a security release: use it, not the earlier two), the last two with prebuilt `corten-driver` binaries for Linux x86_64 and macOS (arm64 and x86_64) that `cargo-corten` pins by SHA-256.
 
 ## Why "Corten"
 
@@ -123,7 +123,7 @@ $ cd path/to/your-crate && cargo corten check --unpinned-driver "$driver"
 
 ### In CI: the GitHub Action
 
-The same check runs in a GitHub Actions workflow through this repository's [`action.yml`](action.yml). It is not listed on the GitHub Marketplace: call it by repository path, pinned to a full commit SHA (or to a signed version tag such as `v0.2.0`; tags are never moved):
+The same check runs in a GitHub Actions workflow through this repository's [`action.yml`](action.yml). It is not listed on the GitHub Marketplace: call it by repository path, pinned to a full commit SHA (or to a signed version tag such as `v0.2.1`; tags are never moved):
 
 ```yaml
 jobs:
