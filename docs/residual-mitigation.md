@@ -126,7 +126,7 @@ The order weighs Top 25 and KEV exposure against cost. Each strategy is one way 
 
 **Today.** `corten_std::label` checks labels at write, log, respond and serialize, per value (Phase 4).
 
-**Proposal.** Errors carry the highest label of the data they mention. The respond sink renders only `Public` error detail and a generic message otherwise (CWE-209, 210, 211, 550). The log sink refuses `Secret` and `Confidential` values (CWE-532, 215, 1295).
+**Proposal.** Errors carry the highest label of the data they mention. The respond sink renders only `Public` error detail and a generic message otherwise (CWE-209, 210, 211, 550). The log sink refuses `Secret` and `Confidential` values (CWE-532, 215, 1295). Design, with what the sinks refuse today: [`gates/labels-proposal.md`](gates/labels-proposal.md) (2026-12-22).
 
 ### 10. Misuse-resistant cryptography and randomness (42)
 

@@ -63,3 +63,19 @@ A blocker to name now: there is no listener or request type in `corten-std` (`ga
 - **No `corten-driver` lint.** Private fields and the absence of any public constructor leave no other route for a lint to refuse.
 
 **CWE-566 is not covered by step 1**: `corten-std` has no database capability. A data capability is now scheduled for it (question 24): a database grant whose protected queries take the row key from a proof, with row-level security underneath. CWE-566 stays planned on the chart because that item delivers it.
+
+## Cedar weighed against the prototype (2026-12-22)
+
+Q3 asked for this once step 1 existed. **Recommendation: keep `Policy` as the interface and do not add Cedar to `corten-std`.** Whether to adopt it is the owner's decision (principle 6); nothing was added.
+
+| | `corten_std::authz` (step 1) | `cedar-policy` 4.16.0, default features |
+| --- | --- | --- |
+| Packages added | 0 | 67 that `corten-std` does not already have (`cargo tree`, Linux, normal and build dependencies) |
+| `cargo deny` with this repository's `deny.toml` | Passes | Fails: 3 licence rejections (`Zlib` twice, `Apache-2.0 WITH LLVM-exception` once) and 3 duplicate crates. No advisory it refuses |
+| Build | Part of the prelude | 621 s of CPU for a release build of an empty program that depends on it; its build script generates parsers |
+| What it guarantees | A protected operation needs a proof for that key | The same, no more: it would sit behind `Policy::allows` |
+| What it adds | | Policies as data, separate from the code, that can be reviewed and analysed on their own |
+
+**A program can use Cedar today without the prelude carrying it.** A probe implemented `Policy<Read, String>` by calling Cedar's `Authorizer`; its decision function gave the expected three answers (the permitted pair allowed, another key and another user denied), and the program passes `cargo corten check` (macOS, 1.99.1) once the operator admits five crates: `cedar-policy`, `cedar-policy-core`, `linked-hash-map`, `nonempty` and `smol_str`. `allows` itself was compiled, not run: it needs a signed token.
+
+Adopting it in the prelude would put a parser and an evaluator in the trusted base of every program, including those with one-line policies. The case for it returns if several programs need policies changed without a rebuild, or an auditor needs to analyse them.
