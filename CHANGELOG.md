@@ -4,6 +4,10 @@ Newest first. Releases are tags signed with the maintainer's OpenPGP key; verify
 
 ## Unreleased
 
+### Added
+
+- **A status page**, `docs/STATUS.md` (2026-12-26): what works, what is next and what waits on the owner, linked from AGENTS.md.
+
 ## v0.2.1 (2026-12-22)
 
 A security release: upgrade from v0.1.0 and v0.2.0, in which a checked repository can run a program with the operator's privileges outside the sandbox (below). It also adds `cargo corten fix`. **Two changes can need action when upgrading:** a repository that sets a registry credential provider is refused until the operator has that setting in `$CARGO_HOME/config.toml`, and a workflow that ran `cargo corten` or `corten-sandbox` by bare name in a step after the action must call the action again or use the full path. **This release attaches no `corten-driver` binaries: use the ones from v0.2.0.** The lints are unchanged since then, and this `cargo-corten` pins those same three binaries by SHA-256. New ones were planned, but GitHub had no macOS arm64 runner for the build, and the security fix does not wait for it. The workspace crates and the lint driver's source are versioned 0.2.1.
